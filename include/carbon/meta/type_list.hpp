@@ -103,11 +103,13 @@ namespace meta {
 
     template <size_t Cap, size_t Align, size_t Cum, size_t... Offs, typename T, typename... Ts>
     struct offsets_impl<Cap, Align, Cum, index_list<Offs...>, type_list<T, Ts...>>
-      : offsets_impl<Cap, Align, Cum + align_up(Cap * sizeof(T), Align),
-                     index_list<Offs..., Cum>, type_list<Ts...>> {};
+      : offsets_impl<Cap, Align, Cum + align_up(Cap * stored_size<T>::value, Align),
+               index_list<Offs..., Cum>, type_list<Ts...>> {};
   }
 
   template <size_t Cap, size_t Align, typename List>
   struct canonical_offsets
     : detail::offsets_impl<Cap, Align, align_up(Cap >> 2, Align), index_list<>, List> {};
+
+
 }

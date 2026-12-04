@@ -16,6 +16,7 @@ namespace world {
   struct AllocatorContext {
     PagedAllocator m_allocator; 
     size_t m_sig[WORDS];
+    const size_t* m_offsets;
     size_t m_generation = 0;
   };
   

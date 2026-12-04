@@ -1,5 +1,6 @@
 #pragma once 
 
+#include "carbon/meta/type_list.hpp"
 #include "carbon/platform/allocator.hpp"
 #include "carbon/platform/pageblock.hpp"
 #include "carbon/world/archetype.hpp"
@@ -31,7 +32,9 @@ namespace api {
         //static size_t archetypeIndex = world::getLocalArchetypeIndex<Arch, World>();
 
         constexpr size_t BLOCK_CAPACITY = ((world::BLOCK_SIZE - (Arch::length + 1) * platform::WORD_LENGTH) << 3) / ((meta::size_sum<typename std::decay<Ts>::type...>::value << 3) + 2);
-
+        
+        using Offsets = meta::canonical_offsets<BLOCK_CAPACITY, platform::WORD_LENGTH, typename Arch::canonical>;
+        
         // Fills up current block before recycling to ease tlb pressure
         // Thread template ensures each thread receives a unique block
         // Reduce static loads 
@@ -50,13 +53,12 @@ namespace api {
           c.m_block      = c.m_allocator->allocate();
           c.m_blockIndex = c.m_allocator->m_currentBlock;
 
+          c.m_context->m_offsets = Offsets::value;
           c.m_context->m_generation = ++m_cgen; // Update to allocator map
      // std::cout << c.m_context->m_generation << std::endl;
           return c;
         }();
-        
-        using Offsets = meta::canonical_offsets<BLOCK_CAPACITY, platform::WORD_LENGTH, typename Arch::canonical>;
-        
+
         for (;;) {
           for (; c.m_block->m_waterline < (BLOCK_CAPACITY >> platform::WORD_SHIFT); c.m_block->m_waterline++) {
             size_t& word = reinterpret_cast<size_t*>(c.m_block->data())[c.m_block->m_waterline];
@@ -109,7 +111,6 @@ namespace api {
       template <typename... Ts, typename F> void query(F&& f) {
         using Query = filter::Query<Ts...>;
         static world::QuerySig<Query, World> qSig = world::QuerySig<Query, World>::get();
-        static size_t archetypeWaterline = 0;
   
         static uint8_t* allocators = reinterpret_cast<uint8_t*>(mmap(nullptr, world::BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));       
         static size_t generation = 0;
@@ -142,7 +143,8 @@ namespace api {
              //   std::cout << context->m_generation << std::endl;
                 for (auto* pb : context->m_allocator) {
                   if (pb->m_generation > generation) {
-                    std::cout << pb << std::endl;
+                    // Emit as jobs
+                    
                   }
                 }
              }
@@ -161,7 +163,6 @@ namespace api {
       constexpr static size_t ALLOCATOR_BLOCK_CAPACITY = world::BLOCK_SIZE / sizeof(world::PagedAllocator*);
       constexpr static size_t ALLOCATOR_BLOCK_CAPACITY_SHIFT = platform::log2_constexpr(ALLOCATOR_BLOCK_CAPACITY);
 
-      size_t m_qgen = 0; // Generation of query state 
       size_t m_cgen = 0; // Creation gen 
 
       template<size_t Thread, typename Arch> struct Cache {
@@ -201,7 +202,7 @@ namespace api {
         ::new (static_cast<void*>(base + offset + index * sizeof(D))) D(std::forward<T>(value));
       }
 
-      // Instance bound glabal allocator 
+      // Instance bound glabal allocator
       world::ArchetypeStorage<World>* m_storage;
       friend class api::Core<World>;
   };

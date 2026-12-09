@@ -16,7 +16,13 @@ namespace api {
         System<World>* sys = &s;
         sys->m_storage = &m_storage; 
         sys->update(0.0f);
+
+       // sys->runJobs();
         return;
+      }
+
+      void tick() {
+
       }
 
     private: 

@@ -1,5 +1,6 @@
 #pragma once 
 
+#include "carbon/api/job.hpp"
 #include "carbon/meta/type_list.hpp"
 #include "carbon/platform/allocator.hpp"
 #include "carbon/platform/pageblock.hpp"
@@ -17,6 +18,8 @@
 #include <sys/mman.h>
 
 namespace api {
+  #define QUERY_CAP 256
+
   template <typename World> class Core;
 
   // System base class to inherit from 
@@ -55,7 +58,8 @@ namespace api {
 
           c.m_context->m_offsets = Offsets::value;
           c.m_context->m_generation = ++m_cgen; // Update to allocator map
-     // std::cout << c.m_context->m_generation << std::endl;
+    
+          // std::cout << c.m_context->m_generation << std::endl;
           return c;
         }();
 
@@ -84,6 +88,7 @@ namespace api {
           }
 
           refill(c.m_allocator, c.m_block, c.m_blockIndex);
+
           m_cgen++;
           c.m_block->m_generation = m_cgen;
           c.m_context->m_generation = m_cgen;
@@ -108,17 +113,21 @@ namespace api {
       }
 
       // Queries belong to a system 
-      template <typename... Ts, typename F> void query(F&& f) {
+      template <size_t Thread, typename... Ts, typename F> void query(F&& f) {
         using Query = filter::Query<Ts...>;
         static world::QuerySig<Query, World> qSig = world::QuerySig<Query, World>::get();
   
-        static uint8_t* allocators = reinterpret_cast<uint8_t*>(mmap(nullptr, world::BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));       
         static size_t generation = 0;
-        static size_t matchedCount = 0;
+        static size_t index = world::getLocalQueryIndex<Query, World>();
+        // Shouldnt exceed QUERY_CAP
+    
+        static size_t word = index >> platform::WORD_SHIFT;
+        static size_t shift = index & (platform::WORD_LENGTH - 1);
+
+        m_queries[Thread][word] |= size_t(1) << shift; // Mark active
 
         if (generation < m_cgen) { // Updated map requires reindexing
           // Loop over all threads 
-          
           for (size_t arch = 0; arch < world::worldArchetypeCounter<World>.load(std::memory_order_relaxed); arch++) {
             for (size_t thread = 0; thread < world::THREAD_COUNT; thread++) {
               world::AllocatorContext* context = m_storage->allocator(arch * world::THREAD_COUNT + thread);
@@ -133,29 +142,33 @@ namespace api {
                 if ((req & context->m_sig[w]) != req || qSig.m_withouts[w] & context->m_sig[w]) valid = false;
               }
               
-              if (valid) { 
-                size_t block = matchedCount >> ALLOCATOR_BLOCK_CAPACITY_SHIFT;
-                size_t shift = matchedCount & (ALLOCATOR_BLOCK_CAPACITY - 1);
-                matchedCount++;  
+              if (valid) {            
+                // Matching bitsets
+                size_t* offsets = new size_t[Query::queries::length];
+                size_t rank = 0;
 
-                if (shift >= ALLOCATOR_BLOCK_CAPACITY - 1) allocators = reinterpret_cast<uint8_t*>(mremap(allocators, block * world::BLOCK_SIZE, (block + 1) * world::BLOCK_SIZE, MREMAP_MAYMOVE));
-                //*reinterpret_cast<world::PagedAllocator**>(allocators + (block * world::BLOCK_SIZE) + (shift * sizeof(world::PagedAllocator*))) = &context->m_allocator;
-             //   std::cout << context->m_generation << std::endl;
+                auto perm = meta::permutation<typename Query::queries, typename meta::sort_types<typename Query::queries>::type>::value;
+                world::for_each_common(qSig.m_queries, context->m_sig, [&](size_t, size_t, size_t ib) {
+                    offsets[perm[rank++]] = context->m_offsets[ib];
+                    // Permutated to Ts...
+                }); 
+
+                // for (size_t i = 0; i < Query::queries::length; i++) {
+                //  std::cout << i << ": " << offsets[i] << std::endl; 
+                //}
+
                 for (auto* pb : context->m_allocator) {
                   if (pb->m_generation > generation) {
                     // Emit as jobs
-                    
+                    m_fa.pushJob(Thread, Job::make<typename Query::queries>(f, index, offsets, pb));
                   }
                 }
-             }
+              }
             }
           }
 
           generation = m_cgen;
         }
-
-
-        //std::cout << matchedCount << std::endl;
         //static world::Signature sig = [];
       } 
 
@@ -164,6 +177,10 @@ namespace api {
       constexpr static size_t ALLOCATOR_BLOCK_CAPACITY_SHIFT = platform::log2_constexpr(ALLOCATOR_BLOCK_CAPACITY);
 
       size_t m_cgen = 0; // Creation gen 
+      FrameArena m_fa;
+
+      constexpr static size_t QUERY_WORDS = QUERY_CAP >> platform::WORD_SHIFT;
+      size_t m_queries[world::THREAD_COUNT][QUERY_WORDS];
 
       template<size_t Thread, typename Arch> struct Cache {
         world::AllocatorContext* m_context;
@@ -182,11 +199,15 @@ namespace api {
           block = allocator->at(allocator->m_cursor);
           blockIndex = allocator->m_cursor;
           return;
-        } 
+        }
           
         block = allocator->allocate();
         allocator->m_cursor = allocator->m_currentBlock;
         blockIndex = allocator->m_cursor;
+      }
+
+      // Called ST 
+      void runJobs() {
       }
 
       template <typename Offsets, typename Canon, typename T> inline void storeIfData(unsigned char*, size_t, T&&, std::true_type /*empty*/) {}

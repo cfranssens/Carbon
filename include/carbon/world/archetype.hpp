@@ -13,12 +13,41 @@ namespace world {
   #define MAX_TYPES 128
   static constexpr size_t WORDS = ceil_div(MAX_TYPES, platform::WORD_LENGTH);
 
+  struct printer {
+    template <typename T, size_t I>
+    void operator()() const {
+      std::cout << I << ": " << typeid(T).name() << std::endl;
+    }
+  };
+
   template <typename L> struct ArchetypeImpl;
   template <typename... Ts> struct ArchetypeImpl<meta::type_list<Ts...>>{
-    using canonical = meta::type_list<Ts...>;
+    using canonical = typename meta::sort_types<meta::type_list<Ts...>>::type;
     static constexpr size_t length = sizeof...(Ts);
+    
+    void debug() {
+      meta::for_each_type<canonical>::apply(printer{}); 
+    }
   //static constexpr size_t capacity = (platform::WORD_MAX - (length * std::max({sizeof(Ts)...}))) / (((sizeof(Ts) + ...) << 3) + 2);
   };
+
+  // Match bitsets
+  template <size_t WORDS, class F> void for_each_common(const size_t (&a)[WORDS], const size_t (&b)[WORDS], F&& f) {
+    size_t rankA = 0, rankB = 0;                    
+    for (size_t w = 0; w < WORDS; ++w) {
+        size_t common = a[w] & b[w];
+        while (common) {
+            unsigned bit   = __builtin_ctzll(common);
+            size_t   below = ((size_t)1 << bit) - 1;
+            f(w * platform::WORD_LENGTH + bit,                       
+              rankA + __builtin_popcountll(a[w] & below),         
+              rankB + __builtin_popcountll(b[w] & below));        
+            common &= common - 1;                   
+        }
+        rankA += __builtin_popcountll(a[w]);
+        rankB += __builtin_popcountll(b[w]);
+    }
+  }
 
   template <typename... Ts>
   using Archetype = ArchetypeImpl<typename meta::sort_types<meta::type_list<Ts...>>::type>;
@@ -34,6 +63,13 @@ namespace world {
   // Gets Type index local to N
   template <typename T, typename World> size_t getLocalTypeIndex() {
     static size_t index = world::worldTypeCounter<World>.fetch_add(1, std::memory_order_relaxed);
+    return index;
+  }
+
+  template<typename World> inline std::atomic<size_t> worldQueryCounter {0};
+  // Gets Type index local to N
+  template <typename T, typename World> size_t getLocalQueryIndex() {
+    static size_t index = world::worldQueryCounter<World>.fetch_add(1, std::memory_order_relaxed);
     return index;
   }
 

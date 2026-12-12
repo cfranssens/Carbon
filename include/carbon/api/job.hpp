@@ -14,6 +14,15 @@ namespace api {
   template <size_t... Is>
   struct make_indices<0, Is...> { typedef indices<Is...> type; };
 
+  #define QUERY_CAP 64
+  constexpr static size_t QUERY_WORDS = QUERY_CAP >> platform::WORD_SHIFT;
+
+  struct Layer {
+    world::ConflictSig m_sig; 
+    size_t m_queries[QUERY_WORDS];
+    bool m_cached; 
+  };  
+
   // So scary
   struct alignas(64) Job {
     typedef void (*Fn)(const Job&);
@@ -54,18 +63,23 @@ namespace api {
     template <typename F, typename... Ts, size_t... Is>
     static void call(const Job& j, meta::type_list<Ts...>, indices<Is...>) {
       const F& f = *static_cast<const F*>(j.m_ctx);
-      uint8_t* base = reinterpret_cast<uint8_t*>(j.m_payload);
-      iterate(f, reinterpret_cast<const size_t*>(base), j.m_payload->m_capacity >> platform::WORD_SHIFT, reinterpret_cast<Ts*>(base + j.m_offsets[Is])...);
+      uint8_t* base = reinterpret_cast<uint8_t*>(j.m_payload->data());
+      //std::cout << j.m_payload->m_words << std::endl;
+      iterate(f, reinterpret_cast<const size_t*>(base), j.m_payload->m_words, reinterpret_cast<Ts*>(base + j.m_offsets[Is])...);
     }
 
-    template <typename F, typename... Cols>
-    static void iterate(const F& f, const size_t* live, size_t words, Cols*... cols) {
+    template <typename F, typename... Cols> static void iterate(const F& f, const size_t* live, size_t words, Cols* __restrict... cols) {
       for (size_t w = 0; w < words; ++w) {
         size_t bits = live[w];
-        while (bits) {
-          const size_t i = (w << 6) + static_cast<size_t>(__builtin_ctzll(bits));
-          bits &= bits - 1;      // clear lowest set bit
-          f(cols[i]...);         // f(T0&, T1&, ...)
+        const size_t base = w << platform::WORD_SHIFT;
+        if (bits == ~size_t(0)) {
+          for (size_t j = 0; j < 64; ++j) f(cols[base + j]...);   // vectorizable
+        } else {
+          while (bits) {
+            const size_t i = base + static_cast<size_t>(__builtin_ctzll(bits));
+            bits &= bits - 1;
+            f(cols[i]...);
+          }
         }
       }
     }

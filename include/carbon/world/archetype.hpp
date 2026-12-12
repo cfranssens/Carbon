@@ -87,6 +87,37 @@ namespace world {
     }
   };
 
+  struct ConflictSig {
+    size_t m_reads[WORDS];
+    size_t m_writes[WORDS];
+  
+    void merge(const ConflictSig& o) {
+      for (size_t i = 0; i < WORDS; i++) {
+        m_reads[i]   |= o.m_reads[i];
+        m_writes[i]  |= o.m_writes[i];
+      }
+    }
+
+    // RW, WR or WW
+    bool conflicts(const ConflictSig& o) const {
+      for (size_t i = 0; i < WORDS; i++)
+        if ((m_writes[i] & (o.m_reads[i] | o.m_writes[i])) | (o.m_writes[i] & m_reads[i])) return true;
+      return false;
+    }
+
+    void debug() {
+      std::cout << "ConflictSig: {";
+      for (size_t j = 0; j < 1; j++) {
+        std::cout << std::bitset<16>(m_reads[j]) << " ";
+      }
+      std::cout << "| ";
+      for (size_t j = 0; j < 1; j++) {
+        std::cout << std::bitset<16>(m_writes[j]) << " ";
+      }
+      std::cout << "}" << std::endl;
+    }
+  };
+
   template <typename Query, typename World> struct QuerySig {
     size_t m_queries[WORDS];
     size_t m_withs[WORDS];
@@ -107,10 +138,24 @@ namespace world {
       std::cout << std::endl;
     }
 
+    static ConflictSig conflictSig() {
+      ConflictSig c;
+      meta::for_each_type<typename Query::queries>::apply(RouteBits{c});
+      return c;
+    }
+
     private:
       template <typename List> static void fill(size_t (&words)[WORDS]) {
       meta::for_each_type<List>::apply(SetBits<WORDS, World>{words});
     }
+
+    struct RouteBits {
+      ConflictSig& sig;
+      template <typename T, size_t I> void operator()() {
+        SetBits<WORDS, World> set{std::is_const<T>::value ? sig.m_reads : sig.m_writes};
+        set.template operator()<typename std::remove_const<T>::type, I>();
+      }
+    };
 
     static QuerySig build() {
       QuerySig s = QuerySig(); 

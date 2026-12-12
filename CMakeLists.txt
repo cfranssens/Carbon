@@ -30,6 +30,16 @@ target_compile_options(carbon-dev PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/O2 /Oi /Gy /W4>
 )
 
+add_executable(carbon-bench src/bench.cpp)
 
+find_package(EnTT CONFIG REQUIRED)
+find_package(flecs CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 
+target_link_libraries(carbon-bench PRIVATE Carbon EnTT::EnTT flecs::flecs Threads::Threads)
+
+target_compile_options(carbon-bench PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-O3 -march=native -pipe -Wall -Wextra>
+    $<$<CXX_COMPILER_ID:MSVC>:/O2 /Oi /Gy /W4>
+)
 

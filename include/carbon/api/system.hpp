@@ -18,26 +18,27 @@
 #include <sys/mman.h>
 
 namespace api {
-  #define QUERY_CAP 256
-
   template <typename World> class Core;
 
   // System base class to inherit from 
   template <typename World> class System {
     public: 
       System() {}
+
+      // Runs ST 
       virtual void update(float dt) = 0;
       virtual ~System() {}
 
     protected: 
       template<size_t Thread, typename... Ts> world::Entity createEntity(Ts&&... components) {
-        using Arch = world::Archetype<Ts...>;
+        using Arch = world::Archetype<typename std::decay<Ts>::type...>;
         //static size_t archetypeIndex = world::getLocalArchetypeIndex<Arch, World>();
 
         constexpr size_t BLOCK_CAPACITY = ((world::BLOCK_SIZE - (Arch::length + 1) * platform::WORD_LENGTH) << 3) / ((meta::size_sum<typename std::decay<Ts>::type...>::value << 3) + 2);
         
         using Offsets = meta::canonical_offsets<BLOCK_CAPACITY, platform::WORD_LENGTH, typename Arch::canonical>;
-        
+       // std::cout << BLOCK_CAPACITY << std::endl;    
+
         // Fills up current block before recycling to ease tlb pressure
         // Thread template ensures each thread receives a unique block
         // Reduce static loads 
@@ -55,9 +56,11 @@ namespace api {
 
           c.m_block      = c.m_allocator->allocate();
           c.m_blockIndex = c.m_allocator->m_currentBlock;
+          c.m_block->m_generation = m_cgen;
 
+          c.m_block->m_words = BLOCK_CAPACITY >> platform::WORD_SHIFT;
           c.m_context->m_offsets = Offsets::value;
-          c.m_context->m_generation = ++m_cgen; // Update to allocator map
+          c.m_context->m_generation = m_cgen; // Update to allocator map
     
           // std::cout << c.m_context->m_generation << std::endl;
           return c;
@@ -88,6 +91,7 @@ namespace api {
           }
 
           refill(c.m_allocator, c.m_block, c.m_blockIndex);
+          c.m_block->m_words = BLOCK_CAPACITY >> platform::WORD_SHIFT;
 
           m_cgen++;
           c.m_block->m_generation = m_cgen;
@@ -112,19 +116,34 @@ namespace api {
         }
       }
 
-      // Queries belong to a system 
+      // Queries belong to a system, the query() call is ST!! 
       template <size_t Thread, typename... Ts, typename F> void query(F&& f) {
         using Query = filter::Query<Ts...>;
         static world::QuerySig<Query, World> qSig = world::QuerySig<Query, World>::get();
-  
+        static world::ConflictSig cSig = qSig.conflictSig();
+
         static size_t generation = 0;
+        static size_t layer = [&] {
+          for (size_t i = 0; i < m_layers; i ++) { // Build query sigs
+            world::ConflictSig& sig = m_queries[layer].m_sig;
+            if (!sig.conflicts(cSig)) {
+              sig.merge(cSig);
+              return i;
+            }
+          }
+
+          m_queries[m_layers].m_sig.merge(cSig); 
+          return m_layers++;
+        }();
+
         static size_t index = world::getLocalQueryIndex<Query, World>();
         // Shouldnt exceed QUERY_CAP
     
         static size_t word = index >> platform::WORD_SHIFT;
         static size_t shift = index & (platform::WORD_LENGTH - 1);
 
-        m_queries[Thread][word] |= size_t(1) << shift; // Mark active
+        m_queries[layer].m_queries[word] |= size_t(1) << shift; // Mark active
+        // Reset after running
 
         if (generation < m_cgen) { // Updated map requires reindexing
           // Loop over all threads 
@@ -159,8 +178,9 @@ namespace api {
 
                 for (auto* pb : context->m_allocator) {
                   if (pb->m_generation > generation) {
-                    // Emit as jobs
-                    m_fa.pushJob(Thread, Job::make<typename Query::queries>(f, index, offsets, pb));
+                    // Emit to global FA 
+                    //std::cout << "penis" << std::endl;
+                    m_fa->pushJob(Thread, Job::make<typename Query::queries>(f, index, offsets, pb));
                   }
                 }
               }
@@ -176,11 +196,13 @@ namespace api {
       constexpr static size_t ALLOCATOR_BLOCK_CAPACITY = world::BLOCK_SIZE / sizeof(world::PagedAllocator*);
       constexpr static size_t ALLOCATOR_BLOCK_CAPACITY_SHIFT = platform::log2_constexpr(ALLOCATOR_BLOCK_CAPACITY);
 
-      size_t m_cgen = 0; // Creation gen 
-      FrameArena m_fa;
+      size_t m_cgen = 1; // Creation gen 
+      FrameArena* m_fa;
+ 
+      // [Layer][Thread][BITSET]
 
-      constexpr static size_t QUERY_WORDS = QUERY_CAP >> platform::WORD_SHIFT;
-      size_t m_queries[world::THREAD_COUNT][QUERY_WORDS];
+      api::Layer m_queries[QUERY_CAP];
+      size_t m_layers = 0; 
 
       template<size_t Thread, typename Arch> struct Cache {
         world::AllocatorContext* m_context;
@@ -204,10 +226,6 @@ namespace api {
         block = allocator->allocate();
         allocator->m_cursor = allocator->m_currentBlock;
         blockIndex = allocator->m_cursor;
-      }
-
-      // Called ST 
-      void runJobs() {
       }
 
       template <typename Offsets, typename Canon, typename T> inline void storeIfData(unsigned char*, size_t, T&&, std::true_type /*empty*/) {}

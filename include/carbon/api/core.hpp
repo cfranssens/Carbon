@@ -8,15 +8,28 @@
 #include <cstring>
 #include <memory>
 #include <sys/mman.h>
+#include <thread>
 
 namespace api {
  
   // Instance data
   template <typename World> class Core {
-    public: 
-      Core() {}
-      ~Core() {}
-    
+    public:
+
+      constexpr static size_t workers = world::THREAD_COUNT > 1 ? world::THREAD_COUNT - 1 : 0;
+      std::thread m_workers[workers];
+      
+      Core() {
+        for (size_t i = 0; i < workers; i++) 
+          m_workers[i] = std::thread([this, i] { m_queue.workerLoop(i); });
+        }
+      ~Core() {
+        m_queue.stop();
+        for (size_t i = 0; i < workers; i++) {
+          m_workers[i].join();
+        }
+      }
+
       template <typename Sys> void registerSystem() {
         Sys s;
         static void* mem = mmap(nullptr, world::BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -29,44 +42,70 @@ namespace api {
         return;
       }
 
+      static void runSystem(const Job& j, size_t thread) {
+        System<World>* sys = static_cast<System<World>*>(j.m_ctx);
+        sys->m_thread = thread;
+        sys->update(j.m_dt);
+      }
+
       void tick() {
         for (size_t c = 0; c < m_count; c++) {
-          m_systems[c]->update(0.0f); 
+          System<World>* sys = m_systems[c];
+          Job& job  = sys->m_updateJob;
+          job.m_fn  = &runSystem;  
+          job.m_ctx = sys;
+          job.m_dt  = 0.0f;
+          m_queue.push(&job);
         }
 
-        // Expand into execution layers
+        m_queue.drain(); // Wait for update() calls to finish
+
         //std::cout <<  sizeof(Layer) * QUERY_CAP << std::endl;
         memset(&m_layers, 0, sizeof(Layer) * QUERY_CAP);
-        
-        for (size_t t = 0; t < m_layer; t ++) {       
-          Layer& gLayer = m_layers[t]; 
-
+   
+        static bool toggle = true;
+    
+        m_layer = 0;
+        for (bool pending = true; pending && m_layer < QUERY_CAP; ++m_layer) {
+          pending = false;
+          Layer& g = m_layers[m_layer];
           for (size_t c = 0; c < m_count; c++) {
             System<World>* sys = m_systems[c];
-          
-            for (size_t l = 0; l < sys->m_layers; l++) { 
-              Layer& lLayer = sys->m_queries[l];
-
-              if (!lLayer.m_cached && !gLayer.m_sig.conflicts(lLayer.m_sig)) {
-                gLayer.m_sig.merge(lLayer.m_sig);
-                for (size_t i = 0; i < QUERY_WORDS; i++) gLayer.m_queries[i] |= lLayer.m_queries[i];             
-                lLayer.m_cached = true;
-              }
+            for (size_t l = 0; l < sys->m_layers; l++) {
+              Layer& L = sys->m_queries[l];
+              if (L.m_cached == toggle) continue;
+              if (g.m_sig.conflicts(L.m_sig)) { pending = true; continue; }
+              g.m_sig.merge(L.m_sig);
+              for (size_t i = 0; i < QUERY_WORDS; i++) g.m_queries[i] |= L.m_queries[i];
+              L.m_cached = toggle;
             }
           }
         }
 
         for (size_t l = 0; l < m_layer; l++) {
           Layer& gLayer = m_layers[l];
-          for (size_t j = 0; j < m_fa.count(0); j++) {
-            Job& job = m_fa.at(j, 0);
-            
-            size_t word = job.m_query >> platform::WORD_SHIFT;
-            size_t shift = job.m_query & (platform::WORD_LENGTH - 1);
 
-            if (gLayer.m_queries[word] & (size_t(1) << shift)) job.run();
-          } 
+          for (size_t t = 0; t < world::THREAD_COUNT; t++) {
+            for (size_t j = 0; j < m_fa.count(t); j++) {
+              Job& job = m_fa.at(j, t);
+
+              size_t word  = job.m_query >> platform::WORD_SHIFT;
+              size_t shift = job.m_query & (platform::WORD_LENGTH - 1);
+
+              if (gLayer.m_queries[word] & (size_t(1) << shift)) m_queue.push(&job);
+            }
+          }
+
+          m_queue.drain(); 
+        }        
+
+        for (size_t c = 0; c < m_count; c++) {
+          System<World>* sys = m_systems[c];
+          for (size_t l = 0; l < sys->m_layers; l++)
+            memset(sys->m_queries[l].m_queries, 0, sizeof(sys->m_queries[l].m_queries));
         }
+
+        toggle = !toggle;
       }
 
       void debug() {
@@ -85,8 +124,9 @@ namespace api {
      
       api::FrameArena m_fa; // Per frame context
       world::ArchetypeStorage<World> m_storage;
+      TaskQueue m_queue;
 
       Layer m_layers[QUERY_CAP] {};
-      size_t m_layer = 5;
+      size_t m_layer = 0;
   };
 }

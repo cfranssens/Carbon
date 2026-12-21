@@ -68,7 +68,7 @@ namespace world {
 
   template<typename World> inline std::atomic<size_t> worldQueryCounter {0};
   // Gets Type index local to N
-  template <typename T, typename World> size_t getLocalQueryIndex() {
+  template <typename T, typename F, typename World> size_t getLocalQueryIndex() {
     static size_t index = world::worldQueryCounter<World>.fetch_add(1, std::memory_order_relaxed);
     return index;
   }
@@ -117,6 +117,25 @@ namespace world {
       std::cout << "}" << std::endl;
     }
   };
+
+  struct HashBits {
+    world::ConflictSig& sig;
+    template <typename T, size_t I> void operator()() const {
+      const uint64_t id  = meta::id<T>();   // cv/ref-stripped
+      const size_t   bit = (id ^ (id >> 32)) % (WORDS * platform::WORD_LENGTH);
+      size_t (&set)[WORDS] = std::is_const<T>::value ? sig.m_reads : sig.m_writes;
+      set[bit >> platform::WORD_SHIFT] |= size_t(1) << (bit & (platform::WORD_LENGTH - 1));
+    }
+  };
+
+  inline size_t find_id(const uint64_t* ids, size_t n, uint64_t id) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+      size_t m = (lo + hi) >> 1;
+      if (ids[m] < id) lo = m + 1; else hi = m;
+    }
+    return (lo < n && ids[lo] == id) ? lo : n;
+  }
 
   template <typename Query, typename World> struct QuerySig {
     size_t m_queries[WORDS];

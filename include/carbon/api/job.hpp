@@ -21,11 +21,11 @@ namespace api {
     world::ConflictSig m_sig; 
     size_t m_queries[QUERY_WORDS];
     bool m_cached; 
-  };  
+  }; 
 
   // So scary
   struct alignas(64) Job {
-    typedef void (*Fn)(const Job&);
+    typedef void (*Fn)(const Job&, size_t);
 
     size_t m_query; // Matched query
     void* m_ctx = nullptr;
@@ -47,13 +47,12 @@ namespace api {
       return j;
     }
 
-    void run() { m_fn(*this); }
 
-  private:
+    float m_dt = 0.0f;
+    void run(size_t thread) { m_fn(*this, thread); }
+
     template <typename F, typename List>
-    static void thunk(const Job& j) {
-      unpack<F>(j, List());
-    }
+    static void thunk(const Job& j, size_t) { unpack<F>(j, List()); }
 
     template <typename F, typename... Ts>
     static void unpack(const Job& j, meta::type_list<Ts...> l) {
@@ -68,19 +67,50 @@ namespace api {
       iterate(f, reinterpret_cast<const size_t*>(base), j.m_payload->m_words, reinterpret_cast<Ts*>(base + j.m_offsets[Is])...);
     }
 
+    // Iterate n
+    template <typename F, typename... Cols> __attribute__((always_inline)) static inline void dense(const F& f, size_t n, Cols* __restrict... cols) {
+      for (size_t i = 0; i < n; ++i) f(cols[i]...);
+    }
+
     template <typename F, typename... Cols> static void iterate(const F& f, const size_t* live, size_t words, Cols* __restrict... cols) {
-      for (size_t w = 0; w < words; ++w) {
+      constexpr size_t WORD_BITS   = size_t(1) << platform::WORD_SHIFT;
+      constexpr size_t MIN_AVG_RUN = 4; 
+ 
+      size_t w = 0;
+      while (w < words) {
         size_t bits = live[w];
         const size_t base = w << platform::WORD_SHIFT;
+ 
+        if (bits == 0) { ++w; continue; }
+ 
+
         if (bits == ~size_t(0)) {
-          for (size_t j = 0; j < 64; ++j) f(cols[base + j]...);   // vectorizable
+          size_t e = w + 1;
+          while (e < words && live[e] == ~size_t(0)) ++e;
+          dense(f, (e - w) * WORD_BITS, (cols + base)...);
+          w = e;
+          continue;
+        }
+ 
+        const size_t pop  = static_cast<size_t>(__builtin_popcountll(bits));
+        const size_t runs = static_cast<size_t>(__builtin_popcountll(bits & ~(bits << 1)));
+ 
+        if (pop >= MIN_AVG_RUN * runs) {
+          while (bits) {
+            const size_t lo  = static_cast<size_t>(__builtin_ctzll(bits));
+            const size_t len = static_cast<size_t>(__builtin_ctzll(~(bits >> lo)));
+            bits &= bits + (size_t(1) << lo); 
+            dense(f, len, (cols + base + lo)...);
+          }
         } else {
+
           while (bits) {
             const size_t i = base + static_cast<size_t>(__builtin_ctzll(bits));
             bits &= bits - 1;
             f(cols[i]...);
           }
         }
+        ++w;
       }
     }
   };
@@ -136,5 +166,63 @@ namespace api {
       constexpr static size_t ALLOCATOR_BLOCK_CAPACITY_SHIFT = platform::log2_constexpr(ALLOCATOR_BLOCK_CAPACITY);
 
       BumpAllocator m_jobs[world::THREAD_COUNT]; // Per thread allocator. 
+  };
+
+  class TaskQueue {
+    public:
+      TaskQueue() : m_head(0), m_tail(0), m_done(0), m_stop(false) {}
+  
+      // Owning thread only
+      void push(Job* job) {
+        const size_t t = __atomic_load_n(&m_tail, __ATOMIC_RELAXED);
+        while (t - __atomic_load_n(&m_head, __ATOMIC_ACQUIRE) >= CAP) {
+          if (!tryRun(0)) pause();
+        }
+        __atomic_store_n(&m_slots[t & MASK], job, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_tail, t + 1, __ATOMIC_RELEASE); // publish
+      }
+
+      // Run queue element
+      bool tryRun(size_t thread) {
+        size_t h = __atomic_load_n(&m_head, __ATOMIC_ACQUIRE);
+        if (h == __atomic_load_n(&m_tail, __ATOMIC_ACQUIRE)) return false;
+
+        Job* job = __atomic_load_n(&m_slots[h & MASK], __ATOMIC_RELAXED);
+        if (!__atomic_compare_exchange_n(&m_head, &h, h + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return true; 
+
+        job->run(thread);
+        __atomic_fetch_add(&m_done, 1, __ATOMIC_RELEASE);
+        return true;
+      }
+
+      // barrier
+      void drain() {
+        const size_t target = __atomic_load_n(&m_tail, __ATOMIC_RELAXED);
+        while (__atomic_load_n(&m_done, __ATOMIC_ACQUIRE) != target) {
+          if (!tryRun(0)) pause();
+        }
+      }
+
+      void workerLoop(size_t thread) {
+        while (!__atomic_load_n(&m_stop, __ATOMIC_RELAXED)) {
+          if (!tryRun(thread)) pause();
+        }
+      }
+
+      void stop() { __atomic_store_n(&m_stop, true, __ATOMIC_RELEASE); }
+
+  private:
+    static void pause() { __builtin_ia32_pause(); }
+
+    constexpr static size_t CAP  = 1024; 
+    constexpr static size_t MASK = CAP - 1;
+
+    alignas(64) size_t m_head; 
+    alignas(64) size_t m_tail;
+    alignas(64) size_t m_done;
+
+    bool m_stop;
+    Job* m_slots[CAP];
   };
 }

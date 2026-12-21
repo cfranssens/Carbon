@@ -9,13 +9,14 @@
 #include <sys/mman.h>
 
 namespace world {
-  constexpr size_t BLOCK_SIZE = 32 * 1024; 
+  constexpr size_t BLOCK_SIZE = 128 * 1024; 
   constexpr size_t THREAD_COUNT = 8;
   using PagedAllocator = platform::ArenaAllocator<BLOCK_SIZE>;
 
   struct AllocatorContext {
     PagedAllocator m_allocator; 
-    size_t m_sig[WORDS];
+    const uint64_t* m_ids;   // canonical, sorted ascending
+    size_t m_idCount;
     const size_t* m_offsets;
     size_t m_generation = 0;
   };
@@ -27,35 +28,38 @@ namespace world {
         m_storages = reinterpret_cast<uint8_t*>(mmap(nullptr, BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
       };
 
-      AllocatorContext* allocator(size_t index) {
-        size_t block = index >> ALLOCATOR_BLOCK_CAPACITY_SHIFT;
-        size_t shift = index & (ALLOCATOR_BLOCK_CAPACITY - 1);
-        
-        return *reinterpret_cast<AllocatorContext**>(m_storages + (block * BLOCK_SIZE) + (shift * sizeof(AllocatorContext*))); 
+      struct Directory { uint8_t* m_data; size_t m_blockCount; };
+    Directory m_dirs[THREAD_COUNT] = {};
+
+    template <typename Arch> AllocatorContext* allocator(size_t thread) {
+      size_t arch = world::getLocalArchetypeIndex<Arch, World>();  // below
+      if (AllocatorContext* found = allocator(arch * THREAD_COUNT + thread)) return found;
+
+      typedef typename std::aligned_storage<sizeof(AllocatorContext), alignof(AllocatorContext)>::type Storage;
+      static Storage storage[THREAD_COUNT];  // zeroed, no guard
+      AllocatorContext* ctx = new (static_cast<void*>(&storage[thread])) AllocatorContext;
+
+      Directory& d = m_dirs[thread];
+      const size_t block = arch >> ALLOCATOR_BLOCK_CAPACITY_SHIFT;
+      if (block >= d.m_blockCount) {
+        const size_t bytes = (block + 1) * BLOCK_SIZE;
+        void* p = d.m_blockCount
+          ? mremap(d.m_data, d.m_blockCount * BLOCK_SIZE, bytes, MREMAP_MAYMOVE)
+          : mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) std::abort();
+        d.m_data = static_cast<uint8_t*>(p);
+        d.m_blockCount = block + 1;
       }
+      reinterpret_cast<AllocatorContext**>(d.m_data)[arch] = ctx;
+      return ctx;
+    }
 
-      // Call statically 
-      template <typename Arch, size_t Thread> AllocatorContext* allocator() {
-        static_assert(Thread < THREAD_COUNT, "Thread index exceeds THREAD_COUNT");
-        static size_t archetypeIndex = world::getLocalArchetypeIndex<Arch, World>() * THREAD_COUNT + Thread;
-
-        typedef typename std::aligned_storage<sizeof(AllocatorContext), alignof(AllocatorContext)>::type Storage;
-        static Storage storage;                                            // static storage honors alignas(64)
-        static AllocatorContext* alloc = new (static_cast<void*>(&storage)) AllocatorContext;   // needs <new>
-
-        const size_t block      = archetypeIndex >> ALLOCATOR_BLOCK_CAPACITY_SHIFT;
-        const size_t blockIndex = archetypeIndex & (ALLOCATOR_BLOCK_CAPACITY - 1);
-
-        ++m_archCount;
-        if (block >= m_blockCount) {
-        void* p = mremap(m_storages, m_blockCount * BLOCK_SIZE, (block + 1) * BLOCK_SIZE, MREMAP_MAYMOVE);
-          if (p == MAP_FAILED) std::abort();
-          m_storages = static_cast<uint8_t*>(p);
-          m_blockCount = block + 1;
-        }
-        reinterpret_cast<AllocatorContext**>(m_storages + block * BLOCK_SIZE)[blockIndex] = alloc;
-        return alloc;
-      }
+    AllocatorContext* allocator(size_t index) const {
+      const Directory& d = m_dirs[index % THREAD_COUNT]; // AAAH modulo
+      const size_t arch = index / THREAD_COUNT;
+      if (arch >= d.m_blockCount * ALLOCATOR_BLOCK_CAPACITY) return nullptr;
+      return reinterpret_cast<AllocatorContext**>(d.m_data)[arch];
+    }
 
       size_t m_archCount = 0; 
 

@@ -111,5 +111,17 @@ namespace meta {
   struct canonical_offsets
     : detail::offsets_impl<Cap, Align, align_up(Cap >> 2, Align), index_list<>, List> {};
 
+  // Store per id
+  template <typename T>
+  using bare = typename std::remove_cv<typename std::remove_reference<T>::type>::type;
 
+  template <typename T> constexpr uint64_t id() { return type_id<bare<T>>(); }
+
+  template <typename List> struct ids;
+  template <typename... Ts> struct ids<type_list<Ts...>> {
+    static constexpr size_t length = sizeof...(Ts);
+    static constexpr uint64_t value[sizeof...(Ts) ? sizeof...(Ts) : 1] = { id<Ts>()... };
+  };
+  template <typename... Ts>
+  constexpr uint64_t ids<type_list<Ts...>>::value[sizeof...(Ts) ? sizeof...(Ts) : 1];
 }

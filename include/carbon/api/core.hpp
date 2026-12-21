@@ -21,7 +21,7 @@ namespace api {
       
       Core() {
         for (size_t i = 0; i < workers; i++) 
-          m_workers[i] = std::thread([this, i] { m_queue.workerLoop(i); });
+          m_workers[i] = std::thread([this, i] { m_queue.workerLoop(i + 1); });
         }
       ~Core() {
         m_queue.stop();
@@ -49,6 +49,7 @@ namespace api {
       }
 
       void tick() {
+        m_queue.setActive(std::min<size_t>(m_count, world::UPDATE_THREADS));
         for (size_t c = 0; c < m_count; c++) {
           System<World>* sys = m_systems[c];
           Job& job  = sys->m_updateJob;
@@ -82,6 +83,7 @@ namespace api {
           }
         }
 
+        m_queue.setActive(world::THREAD_COUNT);
         for (size_t l = 0; l < m_layer; l++) {
           Layer& gLayer = m_layers[l];
 

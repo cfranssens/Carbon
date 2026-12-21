@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <sys/mman.h>
+#include <thread>
 
 namespace api {
   template <size_t... Is> struct indices {};
@@ -184,6 +185,7 @@ namespace api {
 
       // Run queue element
       bool tryRun(size_t thread) {
+        if (thread >= __atomic_load_n(&m_active, __ATOMIC_RELAXED)) return false;
         size_t h = __atomic_load_n(&m_head, __ATOMIC_ACQUIRE);
         if (h == __atomic_load_n(&m_tail, __ATOMIC_ACQUIRE)) return false;
 
@@ -206,13 +208,21 @@ namespace api {
 
       void workerLoop(size_t thread) {
         while (!__atomic_load_n(&m_stop, __ATOMIC_RELAXED)) {
-          if (!tryRun(thread)) pause();
+        if (thread >= __atomic_load_n(&m_active, __ATOMIC_RELAXED)) {
+          std::this_thread::sleep_for(std::chrono::microseconds(20)); // park, don't spin
+          continue;
+        }
+        if (!tryRun(thread)) pause();
         }
       }
 
       void stop() { __atomic_store_n(&m_stop, true, __ATOMIC_RELEASE); }
 
+    void setActive(size_t n) { __atomic_store_n(&m_active, n, __ATOMIC_RELEASE); }
+
   private:
+    alignas(64) size_t m_active = ~size_t(0);
+    
     static void pause() { __builtin_ia32_pause(); }
 
     constexpr static size_t CAP  = 1024; 

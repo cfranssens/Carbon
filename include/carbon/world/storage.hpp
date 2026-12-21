@@ -9,8 +9,9 @@
 #include <sys/mman.h>
 
 namespace world {
-  constexpr size_t BLOCK_SIZE = 128 * 1024; 
+  constexpr size_t BLOCK_SIZE = 32 * 1024; 
   constexpr size_t THREAD_COUNT = 8;
+  constexpr size_t UPDATE_THREADS = 1;
   using PagedAllocator = platform::ArenaAllocator<BLOCK_SIZE>;
 
   struct AllocatorContext {
